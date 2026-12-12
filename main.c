@@ -92,7 +92,7 @@ int payload_size_arr[] = {100};
 #define NUM_CLIENT_REQUESTS_MAX 128
 int num_client_requests_test = NUM_CLIENT_REQUESTS_MAX;
 
-#define MS_ENABLED true
+#define MS_ENABLED false
 // TCP: 1, 6
 // MS: 1, 6, 32
 int num_clients_arr[] = {NUM_CLIENTS_MAX}; 
@@ -592,6 +592,9 @@ int log_array_items = 0;
 int current_field_num = 0;
 
 /* FUNCTION DEFINITIONS */
+
+// Forward declaration to make this accessible anywhere in the code (hoping that it doesn't clash with any of the names in the malloc implementations, but it shouldn't)
+int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_open_remote_addr);
 
 // In case you need to know the name of the caller function: https://stackoverflow.com/a/16100246
 void ERROR(char* c, ...){
@@ -9490,7 +9493,7 @@ void prepare_tcp(int s, int backlog_entry_index, uint16_t flags /*Host order*/, 
 		}
 		tcb = &(fdinfo[s].channel_backlog[backlog_entry_index]);
 	}
-	if(tcb->st == 0 || tcb->st == TCB_ST_LISTEN || tcb->st == TCB_ST_LISTEN){
+	if(tcb->st == 0 || tcb->st == TCB_ST_LISTEN){
 		ERROR("prepare_tcp incompatible tcb state %d", tcb->st);
 	}
 
@@ -9538,8 +9541,12 @@ void prepare_tcp(int s, int backlog_entry_index, uint16_t flags /*Host order*/, 
 	txcb->seq = ntohl(tcp->seq);
 	int multi_stream_opt_index = search_tcp_option(tcp, OPT_KIND_MS_TCP);
 	if(multi_stream_opt_index<0){
-		txcb->sid = -1;
-		txcb->ssn = -1;
+        if(tcb->ms_option_enabled){
+            txcb->sid = -1;
+        }else{
+            txcb->sid = 0;
+        }
+        txcb->ssn = -1;
 	}else{
 		txcb->sid = (tcp->payload[multi_stream_opt_index+2]>>2) & 0x1F;
 		txcb->ssn = ((tcp->payload[multi_stream_opt_index+2]&0x3) << 8) | tcp->payload[multi_stream_opt_index+3];
@@ -9926,7 +9933,11 @@ void fast_send_tcp(int s, int backlog_entry_index, uint16_t flags /*Host order*/
 
 	tcp->checksum = htons(0);
 	tcp->ack = htonl(tcb->ack_offs + tcb->cumulativeack);
-	tcp->window = htons(0);
+	if(tcb->ms_option_enabled){
+		tcp->window = htons(0);
+	}else{
+		tcp->window = htons(deflate_window_scale(tcb->adwin[0], tcb->out_window_scale_factor));
+	}
 	tcp->checksum = htons(tcp_checksum((uint8_t*) &pseudo, sizeof(pseudo), (uint8_t*) tcp, tcp_totlen));
 
 	send_ip((unsigned char*) tcp, (unsigned char*) &(tcb->r_addr), tcp_totlen, TCP_PROTO);
@@ -10429,7 +10440,7 @@ void stream_holes_scheduler(int s){
 		if(tcb->write_side_close_state[sid] == WR_CLOSE_ST_LSS_REQUESTED){
 			if(tcb->txfree[sid] == TX_BUFFER_SIZE){
 				if(!tcb->ms_option_enabled){
-					prepare_tcp(s, -1, ACK | FIN, NULL, 0, PAYLOAD_OPTIONS_TEMPLATE, sizeof(PAYLOAD_OPTIONS_TEMPLATE));
+					fsm(s, FSM_EVENT_DO_CHANNEL_CLOSE, NULL, NULL);
 				}else{
 					// Enqueue LSS segment
 					int optlen = sizeof(PAYLOAD_OPTIONS_TEMPLATE_MS);
@@ -11288,6 +11299,9 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 				// The SYN+ACK has been retransmitted (ignored)
 				break;
 			}else if(event == FSM_EVENT_STREAM_TIMEOUT){
+				if(!tcb->ms_option_enabled){
+					ERROR("unexpected TCB_ST_ESTABLISHED FSM_EVENT_STREAM_TIMEOUT in fsm without MS-TCP enabled");
+				}
 				int sid = fdinfo[s].sid;
 				int ssn = fdinfo[s].tcb->next_ssn[sid];
 				const int optlen = sizeof(PAYLOAD_OPTIONS_TEMPLATE_MS);
@@ -11353,7 +11367,10 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 						DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_LAST_ACK");
 						LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_LAST_ACK");
 					}else{
-						ERROR("Transition TCB_ST_ESTABLISHED -> TCB_STATE_CLOSE_WAIT not yet handled for non-MS connections");
+						// (From Claude) Note: this switches state as soon as the FIN arrives, even if it arrived out of order.
+						tcb->st = TCB_ST_CLOSE_WAIT;
+						DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_CLOSE_WAIT");
+						LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_CLOSE_WAIT");
 					}
 				}
 			}else if(event == FSM_EVENT_DO_CHANNEL_CLOSE){
@@ -11414,6 +11431,46 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 				}
 			}
 			break;
+		case TCB_ST_CLOSE_WAIT:
+			if(tcb->ms_option_enabled){
+				ERROR("unexpected fsm state TCB_ST_CLOSE_WAIT with MS-TCP enabled");
+			}
+			if(event == FSM_EVENT_PKT_RCV){
+				// ignore
+			}else if(event == FSM_EVENT_DO_CHANNEL_CLOSE){
+				prepare_tcp(s, -1, FIN|ACK, NULL, 0, PAYLOAD_OPTIONS_TEMPLATE, sizeof(PAYLOAD_OPTIONS_TEMPLATE));
+				tcb->st = TCB_ST_LAST_ACK;
+				DEBUG("TCB_ST_CLOSE_WAIT -> TCB_ST_LAST_ACK");
+				LOG_MESSAGE("TCB_ST_CLOSE_WAIT -> TCB_ST_LAST_ACK");
+			}
+			break;
+		case TCB_ST_CLOSING:
+			if(tcb->ms_option_enabled){
+				ERROR("unexpected fsm state TCB_ST_CLOSE_WAIT with MS-TCP enabled");
+			}
+			if(event == FSM_EVENT_PKT_RCV){
+				// Copied from the TCB_ST_FIN_WAIT_1 fsm
+				if(tcb->txlast == NULL){
+					ERROR("TX queue empty but we are still in TCB_ST_CLOSING");
+				}
+				if(tcb->txlast->segment == NULL){
+					ERROR("txlast should not be acked/sacked in TCB_ST_CLOSING");
+				}
+				if(!(tcb->txlast->fin)){
+					ERROR("txlast should be the FIN in TCB_ST_CLOSING");
+				}
+				if(tcb->txlast->payloadlen != 0){
+					ERROR("txlast should be 0-length in TCB_ST_CLOSING");
+				}
+				bool fin_acked = (tcp->ack == htonl(ntohl(tcb->txlast->segment->seq)+1));
+				if(fin_acked){
+					tcb->fsm_timer = tick + tcb->timeout * 4;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_CLOSING -> TCB_ST_TIME_WAIT");
+					LOG_MESSAGE("TCB_ST_CLOSING -> TCB_ST_TIME_WAIT");
+				}
+			}
+			break;
 		case TCB_ST_LAST_ACK:
 			if(event == FSM_EVENT_PKT_RCV){
 				bool fin_acked = (tcp->ack == htonl(ntohl(tcb->txlast->segment->seq)+1));
@@ -11427,6 +11484,7 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 					LOG_MESSAGE("TCB_ST_LAST_ACK -> TCB_ST_TIME_WAIT");
 				}
 			}
+			break;
 		case TCB_ST_TIME_WAIT:
 			if(event == FSM_EVENT_TIMEOUT){
 				// TX queue (segment may be NULL)
@@ -12018,6 +12076,9 @@ void stream_close_handler(int s, int sid){
 	if(tcb == NULL){
 		ERROR("stream_close_handler tcb NULL");
 	}
+	if(!tcb->ms_option_enabled){
+		ERROR("stream_close_handler called without MS-TCP enabled");
+	}
 	if(sid < 0 || sid > MAX_SID){
 		ERROR("stream_close_handler invalid sid");
 	}
@@ -12363,9 +12424,36 @@ void myio(int ignored){
 			}
 
 
-			
+			uint32_t highest_received_ack_shifted_network_order = htonl(tcb->seq_offs+tcb->sequence);
+			if(tcb->txfirst != NULL){
+				if(tcb->txfirst->segment == NULL){
+					ERROR("There is something wrong with SACK, the first segment in the tx queue can never be a sacked segment");
+				}
+				highest_received_ack_shifted_network_order = tcb->txfirst->segment->seq;
+			}
 
-			if(payload_length > 0 || fin){
+			if(!tcb->ms_option_enabled && payload_length == 0 && !fin){
+				// We run the window update here for 0-length segments for standard TCP, because they are excluded by the check (payload_length > 0 || fin)
+				if(tcp->ack == highest_received_ack_shifted_network_order){
+					uint32_t new_radwin = inflate_window_scale(ntohs(tcp->window), tcb->in_window_scale_factor);
+					int64_t calculated_scheduler_tokens = new_radwin; // signed to handle well possible weird edge cases
+					struct txcontrolbuf* tx_queue_cursor = tcb->txfirst;
+					while(tx_queue_cursor != NULL){
+						if(tx_queue_cursor->sid != 0){
+							// the SID field should be always == 0 for non-MSTCP TCBs
+							ERROR("unexpected sid != 0 with MS option disabled");
+						}
+						if(!tx_queue_cursor->dummy_payload){
+							calculated_scheduler_tokens -= tx_queue_cursor->payloadlen;
+						}
+						tx_queue_cursor = tx_queue_cursor->next;
+					}
+					if(calculated_scheduler_tokens > tcb->scheduler_tokens[0]){
+						// Only increase, for consistency with MS-TCP
+						tcb->scheduler_tokens[0] = calculated_scheduler_tokens;
+					}
+				}
+			}else if(payload_length > 0 || fin){
 				int sid = 0;
 				int ssn = 0;
 				bool dummy_payload = false;
@@ -12404,13 +12492,6 @@ void myio(int ignored){
 						received advertised window reduced by the difference between the incoming ack and the most recent ack. However, this situation
 						can arise only in case segments are reordered over the network, so for now this is just ignored.
 						*/
-						uint32_t highest_received_ack_shifted_network_order = htonl(tcb->seq_offs+tcb->sequence);
-						if(tcb->txfirst != NULL){
-							if(tcb->txfirst->segment == NULL){
-								ERROR("There is something wrong with SACK, the first segment in the tx queue can never be a sacked segment");
-							}
-							highest_received_ack_shifted_network_order = tcb->txfirst->segment->seq;
-						}
 						if(tcp->ack == highest_received_ack_shifted_network_order){
 							uint32_t new_radwin = inflate_window_scale(ntohs(tcp->window), tcb->in_window_scale_factor);
 							int64_t calculated_scheduler_tokens = new_radwin; // signed to handle negative values in weird edge cases
