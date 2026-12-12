@@ -92,7 +92,7 @@ int payload_size_arr[] = {100};
 #define NUM_CLIENT_REQUESTS_MAX 128
 int num_client_requests_test = NUM_CLIENT_REQUESTS_MAX;
 
-#define MS_ENABLED true
+#define MS_ENABLED false
 // TCP: 1, 6
 // MS: 1, 6, 32
 int num_clients_arr[] = {NUM_CLIENTS_MAX}; 
@@ -157,8 +157,8 @@ const int DROP_TARGET_STREAMS[] = {1, 5};
 #define INTERFACE_NAME "eth0" // load_ifconfig
 
 //#define SERVER_IP_STR "88.80.187.84"
-//#define SERVER_IP_STR "172.104.237.69"
-#define SERVER_IP_STR "178.79.147.254"
+#define SERVER_IP_STR "172.104.237.69"
+//#define SERVER_IP_STR "178.79.147.254"
 #define MAIN_LOOP_NANOSLEEP false
 #endif
 
