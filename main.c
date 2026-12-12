@@ -608,12 +608,14 @@ void ERROR(char* c, ...){
 
 void DEBUG(char* c, ...){
 	#ifndef NODEBUG
+	int saved_errno = errno;
 	printf("DEBUG %.6u: ", (uint32_t) tick);
 	va_list args;
 	va_start(args, c);
 	vprintf(c, args);
 	va_end(args);
 	printf("\n");
+	errno = saved_errno;
 	#endif
 }
 
@@ -14128,6 +14130,42 @@ void full_duplex_server_app(int listening_socket){
 	DEBUG("full_duplex_server_app end");
 }
 
+#if false
+#include <openssl/ssl.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
+static long ctrl(BIO *b, int cmd, long n, void *p) { return cmd == BIO_CTRL_FLUSH; }
+
+void ssl_server_app(int listening_socket){
+  SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+  SSL_CTX_use_certificate_file(ctx, "cert.pem", SSL_FILETYPE_PEM);
+  SSL_CTX_use_PrivateKey_file(ctx, "key.pem", SSL_FILETYPE_PEM);
+  int fd = accept(listening_socket, NULL, NULL);
+
+    BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "custom");
+    BIO_meth_set_read(m, myread);
+    BIO_meth_set_write(m, mywrite);
+    BIO_meth_set_ctrl(m, ctrl);
+    BIO *bio = BIO_new(m);
+    BIO_set_data(bio, &fd);
+    BIO_set_init(bio, 1);
+
+    SSL *ssl = SSL_new(ctx);
+    SSL_set_bio(ssl, bio, bio);
+    SSL_accept(ssl);
+    char buf[4096];
+    SSL_read(ssl, buf, sizeof buf);
+    const char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n";
+    SSL_write(ssl, response, sizeof response - 1);
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    BIO_meth_free(m);
+    SSL_CTX_free(ctx);
+    myclose(fd);
+    myclose(listening_socket);
+}
+#endif
 
 
 int main(){
