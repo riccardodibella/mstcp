@@ -92,7 +92,7 @@ int payload_size_arr[] = {100};
 #define NUM_CLIENT_REQUESTS_MAX 128
 int num_client_requests_test = NUM_CLIENT_REQUESTS_MAX;
 
-#define MS_ENABLED false
+#define MS_ENABLED true
 // TCP: 1, 6
 // MS: 1, 6, 32
 int num_clients_arr[] = {NUM_CLIENTS_MAX}; 
@@ -11107,9 +11107,10 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 						tcb->scheduler_tokens[0] = inflate_window_scale(ntohs(tcp->window), tcb->in_window_scale_factor);
 						tcb->txfree[0] = TX_BUFFER_SIZE;
 						tcb->tx_buffer_occupied_region_start[0] = tcb->tx_buffer_occupied_region_end[0] = 0;
-						tcb->next_ssn[0] = 1; // SSN 0 already sent (SYN)
-
-						tcb->next_rx_ssn[0] = 1; // SSN 0 already received (SYN+ACK)
+						if(tcb->ms_option_enabled){
+							tcb->next_ssn[0] = 1; // SSN 0 already sent (SYN)
+							tcb->next_rx_ssn[0] = 1; // SSN 0 already received (SYN+ACK)
+						}
 						tcb->stream_fsm_timer[0] = 0;
 						for(int i = 1; i<TOT_SID; i++){ // Initialize as unused all the streams after SID 0
 							tcb->stream_state[i] = STREAM_STATE_UNUSED;
@@ -11387,6 +11388,7 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 					ERROR("TX queue empty but we are still in TCB_ST_FIN_WAIT_1");
 				}
 				if(tcb->txlast->segment == NULL){
+					// This may happen if another implementation SACKs the FIN... we are not doing it, but it could potentially happen
 					ERROR("txlast should not be acked/sacked in TCB_ST_FIN_WAIT_1");
 				}
 				if(!(tcb->txlast->fin)){
@@ -11454,6 +11456,7 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 					ERROR("TX queue empty but we are still in TCB_ST_CLOSING");
 				}
 				if(tcb->txlast->segment == NULL){
+					// This may happen if another implementation SACKs the FIN... we are not doing it, but it could potentially happen
 					ERROR("txlast should not be acked/sacked in TCB_ST_CLOSING");
 				}
 				if(!(tcb->txlast->fin)){
@@ -11844,18 +11847,10 @@ int myread(int s, unsigned char *buffer, int maxlen){
 		DEBUG("myread maxlen == 0");
 		return 0;
 	}
-	/*
-	if(!fdinfo[s].tcb->ms_option_enabled){
-		ERROR("ms option not enabled myread");
-	}
-	*/
+
 	int sid = fdinfo[s].sid;
 	if(sid == SID_UNASSIGNED){
-		if(!fdinfo[s].tcb->ms_option_enabled){
-			sid = 0;
-		}else{
-			ERROR("sid unassigned myread");
-		}
+		ERROR("sid unassigned myread");
 	}
 	struct tcpctrlblk* tcb = fdinfo[s].tcb;
 	if(tcb->stream_state[sid] < STREAM_STATE_OPENED){
@@ -11910,12 +11905,12 @@ int myread(int s, unsigned char *buffer, int maxlen){
 		if(!tcb->ms_option_enabled){
 			lss = tcb->stream_rx_queue[0]->segment->flags & FIN;
 		}
-		if(lss && (tcb->stream_rx_queue[sid]->dummy_payload || (tcb->stream_rx_queue[sid]->consumed_bytes == tcb->stream_rx_queue[sid]->payload_length) || (!tcb->ms_option_enabled))){
+		if(lss && (tcb->stream_rx_queue[sid]->dummy_payload || (tcb->stream_rx_queue[sid]->consumed_bytes == tcb->stream_rx_queue[sid]->payload_length))){
 			if(read_consumed_bytes != 0){
 				// Do not consume this segment at this time: it will be consumed at the next call of myread, that will return 0
 				break;
 			}else{
-				// Received the LSS!
+				// Received the LSS! (or the FIN for normal TCP)
 
 				if(!tcb->ms_option_enabled && tcb->stream_rx_queue[sid]->dummy_payload){
 					ERROR("DMP LSS with non-MS in myread");
@@ -12384,7 +12379,7 @@ void myio(int ignored){
 							while(cursor != NULL){
 								if(cursor->segment != NULL){
 									uint32_t cursor_shifted_seq = cursor->seq - shifter;
-									uint32_t cursor_shifted_end = cursor_shifted_seq + cursor->payloadlen;
+									uint32_t cursor_shifted_end = cursor_shifted_seq + cursor->payloadlen + (cursor->fin ? 1 : 0); // the FIN occupies one sequence number, so a SACK block ending at the FIN does not cover it
 
 									if(left_shifted_seq <= cursor_shifted_seq && cursor_shifted_end <= right_shifted_seq){
 										//DEBUG("Something removed");
@@ -12676,7 +12671,7 @@ void myio(int ignored){
 							}
 
 							tcb->cumulativeack += tcb->unack->payload_length + (tcb->unack->fin ? 1 : 0);
-							if(!tcb->unack->dummy_payload && !tcb->unack->fin){
+							if(!tcb->unack->dummy_payload){
 								tcb->adwin[tcb->unack->sid] -= tcb->unack->payload_length;
 							}
 
