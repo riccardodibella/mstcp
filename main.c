@@ -53,8 +53,9 @@
 #define CL_MAIN_SERIAL_BLOCKING 2
 #define CL_MAIN_AGGREGATE 3
 #define CL_MAIN_HTML 4
+#define CL_MAIN_INTERNET 5
 
-#define CL_MAIN CL_MAIN_AGGREGATE
+#define CL_MAIN CL_MAIN_INTERNET
 
 #if CL_MAIN == CL_MAIN_PARALLEL
 #define NUM_CLIENTS 10
@@ -105,6 +106,13 @@ int payload_size_arr[] = {RESP_PAYLOAD_BYTES};
 #if CL_MAIN == CL_MAIN_HTML
 #define MS_ENABLED false
 #define NUM_CLIENTS 6
+#endif
+
+#if CL_MAIN == CL_MAIN_INTERNET
+#define MS_ENABLED false
+#define INTERNET_HOST_NAME "www.google.com"
+#define INTERNET_HOST_IP_STR "142.251.153.119" // dig +short www.google.com
+#define INTERNET_HOST_PORT 80
 #endif
 
 #define REQ_BUF_SIZE 100
@@ -13997,6 +14005,83 @@ void main_client_app(){
 	DEBUG("main_client_app end");
 }
 #endif
+
+#if CL_MAIN == CL_MAIN_INTERNET
+void main_client_app(){
+	myread_mode = MYREAD_MODE_BLOCKING;
+	mywrite_mode = MYWRITE_MODE_BLOCKING;
+	myconnect_mode = MYCONNECT_MODE_BLOCKING;
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(INTERNET_HOST_PORT);
+	addr.sin_addr.s_addr = inet_addr(INTERNET_HOST_IP_STR);
+
+	int s = mysocket(AF_INET, SOCK_STREAM, 0);
+	if(s == -1){
+		myperror("mysocket");
+		exit(EXIT_FAILURE);
+	}
+
+	int64_t t_start = get_timestamp_ms();
+	if(myconnect(s, (struct sockaddr*) &addr, sizeof(addr)) < 0){
+		myperror("myconnect");
+		exit(EXIT_FAILURE);
+	}
+	DEBUG("connected to %s (%s) in %"PRId64" ms", INTERNET_HOST_NAME, INTERNET_HOST_IP_STR, get_timestamp_ms() - t_start);
+
+	// HTTP/1.0: no chunked encoding, and the server closes the connection after the response, so we simply read until EOF
+	char req[256];
+	int req_len = snprintf(req, sizeof(req), "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: mstcp-test\r\nAccept: */*\r\n\r\n", INTERNET_HOST_NAME);
+	int sent = 0;
+	while(sent < req_len){
+		int ret = mywrite(s, (uint8_t*) req + sent, req_len - sent);
+		if(ret < 0){
+			myperror("mywrite");
+			exit(EXIT_FAILURE);
+		}
+		sent += ret;
+	}
+
+	const int resp_cap = 1024*1024;
+	char* resp = safe_mymalloc(resp_cap + 1);
+	int recv_bytes = 0;
+	while(true){
+		int ret = myread(s, (unsigned char*) resp + recv_bytes, resp_cap - recv_bytes);
+		if(ret < 0){
+			myperror("myread");
+			exit(EXIT_FAILURE);
+		}
+		if(ret == 0){
+			break; // EOF: the server closed its side
+		}
+		recv_bytes += ret;
+		if(recv_bytes == resp_cap){
+			DEBUG("response buffer full, stopping before EOF");
+			break;
+		}
+	}
+	resp[recv_bytes] = 0;
+	int64_t t_end = get_timestamp_ms();
+
+	char* end_of_headers = strstr(resp, "\r\n\r\n");
+	int header_len = (end_of_headers != NULL) ? (int)(end_of_headers - resp) : recv_bytes;
+	printf("----- response headers -----\n%.*s\n----------------------------\n", header_len, resp);
+  /*
+  printf("----- full response -----\n");
+  fwrite(resp, 1, recv_bytes, stdout);
+  printf("\n-------------------------\n");
+  */
+	DEBUG("received %d bytes (%d header + %d body) in %"PRId64" ms", recv_bytes, header_len, (end_of_headers != NULL) ? recv_bytes - header_len - 4 : 0, t_end - t_start);
+
+	safe_myfree(resp);
+	myclose(s);
+	persistent_nanosleep(5, 0);
+	DEBUG("main_client_app end");
+}
+#endif
+
 
 enum server_state{
 	SERVER_ST_REQ = 0,
