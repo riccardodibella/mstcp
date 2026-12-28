@@ -117,7 +117,7 @@ int payload_size_arr[] = {RESP_PAYLOAD_BYTES};
 #define INTERNET_HOST_PORT 80
 #endif
 
-#define REQ_BUF_SIZE 100
+#define REQ_BUF_SIZE 1000
 #define RESP_BUF_SIZE (100+RESP_PAYLOAD_BYTES)
 
 
@@ -14085,218 +14085,39 @@ void main_client_app(){
 #endif
 
 
-enum server_state{
-	SERVER_ST_REQ = 0,
-	SERVER_ST_RESP,
-	SERVER_ST_STOPPED,
+#define TLS_CERT_CHAIN_FILE "/etc/letsencrypt/live/mstcp.duckdns.org/fullchain.pem"
+#define TLS_PRIVATE_KEY_FILE "/etc/letsencrypt/live/mstcp.duckdns.org/privkey.pem"
+#define SRV_PLAIN_PORT 19500
+#define SRV_TLS_PORT 19501
+#define SRV_HDR_ROOM 128 // space reserved before the 'X' bodies for the response header
+#define SRV_FILE_CHUNK 65536
+
+enum srv_state{
+	SRV_ST_HANDSHAKE = 0, // TLS only
+	SRV_ST_REQ,
+	SRV_ST_RESP,
+	SRV_ST_STOPPED,
 };
 
-struct single_srv_data{
-	int s;
-	enum server_state srv_st;
+struct srv_conn{
+	int s; // file descriptor
+	SSL* ssl; // NULL: plaintext connection
+	enum srv_state st; // server FSM state
 	char req_arr[REQ_BUF_SIZE];
+	char resp_hdr[SRV_HDR_ROOM];
+	int resp_hdr_len; // response headers length
 	int requested_payload_bytes;
-	int current_resp_bytes;
+	int current_resp_bytes; // header + body bytes accepted by the transport so far
 	int64_t delay_timer;
-	FILE* fp;
+	FILE* fp; // NULL: body made of 'X'
 };
-uint8_t srv_data[RESP_BUF_SIZE];
-void full_duplex_server_app(int listening_socket){
-	struct single_srv_data* clients = NULL;
-	int num_clients = 0;
-	while(true){
 
-		struct sockaddr_in remote_addr;
-		remote_addr.sin_family=AF_INET;
-		int len = sizeof(struct sockaddr_in);
-		int new_client_socket = myaccept(listening_socket, (struct sockaddr*) &remote_addr, &len);
-		if(new_client_socket >= 0){
-			//DEBUG("myaccept client %d", num_clients);
-			struct single_srv_data* new_arr = safe_mymalloc(sizeof(struct single_srv_data)*(num_clients+1));
-			if((num_clients == 0) != (clients == NULL)){
-				ERROR("full_duplex_server_app invalid state num_clients client_sockets");
-			}
-			if(clients != NULL){
-				memcpy(new_arr, clients, sizeof(struct single_srv_data)*num_clients);
-				safe_myfree(clients);
-			}
-			clients = new_arr;
-			memset(&clients[num_clients], 0, sizeof(clients[num_clients]));
-			clients[num_clients].s = new_client_socket;
-			num_clients++;
-		}
+uint8_t srv_data[SRV_HDR_ROOM + RESP_PAYLOAD_BYTES]; // [header room]['X' * RESP_PAYLOAD_BYTES], 'X' part filled once
+uint8_t srv_file_buf[SRV_FILE_CHUNK]; // file bodies, refilled at each write attempt
 
-		for(int i=0; i<num_clients; i++){
-			if(clients[i].srv_st == SERVER_ST_REQ){
-				char* strend = clients[i].req_arr;
-				while(*strend){
-					strend++;
-				}
-				int n = myread(clients[i].s, strend, sizeof(clients[i].req_arr));
-				if(n == -1 && myerrno == EAGAIN){
-					myerrno = 0;
-					goto single_app_return;
-				}
-				if(n == 0){
-					DEBUG("received close from client %d", i);
-					myclose(clients[i].s);
-					clients[i].srv_st = SERVER_ST_STOPPED;
-					goto single_app_return;
-				}
-				if(n < 0){
-					myperror("myread");
-					ERROR("full_duplex_server_app myread failed for unexpected reasons");
-				}
-				strend += n;
-				*strend= '\0';
-				char* end_of_headers_substr = strstr(clients[i].req_arr, "\r\n\r\n"); 
-				if(end_of_headers_substr != NULL){
-					//DEBUG(clients[i].req_arr);
-
-					char* requested_ptr = strstr(clients[i].req_arr, "/")+1;
-					char* str_end = requested_ptr;
-					bool all_digits = true;
-					while(*str_end != ' ' && *str_end != '?' && *str_end != '\r' && *str_end != '\n'){
-						if(*str_end < '0' || *str_end > '9'){
-							all_digits = false;
-						}
-						str_end++;
-					}
-
-					if(all_digits){
-						clients[i].requested_payload_bytes = atoi(strstr(clients[i].req_arr, "/")+1);
-						clients[i].fp = NULL;
-					}else{
-						*str_end = 0;
-						char file_path[50];
-						sprintf(file_path, "website_folder/%s", (str_end != requested_ptr) ? requested_ptr : "index.html");
-
-						clients[i].requested_payload_bytes = 0;
-
-						clients[i].fp = fopen(file_path, "r");
-						if(clients[i].fp != NULL){
-							disable_signal_reception(false);
-							fseek(clients[i].fp, 0, SEEK_END); // seek to end of file
-							enable_signal_reception(false);
-							clients[i].requested_payload_bytes = (int) ftell(clients[i].fp); // get current file pointer
-						}
-					}
-
-					char* delay_header = strcasestr(clients[i].req_arr, "X-Delay: ");
-					if(delay_header != NULL){
-						char* delay_payload = delay_header + strlen("X-Delay: ");
-						if(*delay_payload == '1'){
-							clients[i].delay_timer = get_timestamp_ms() + DELAY_DURATION_MS;
-						}
-					}
-
-					clients[i].current_resp_bytes = 0;
-					clients[i].srv_st = SERVER_ST_RESP;
-				}
-			}else if(clients[i].srv_st == SERVER_ST_RESP){
-				if(clients[i].delay_timer != 0 && get_timestamp_ms() < clients[i].delay_timer){
-					// Timer not elapsed
-					goto single_app_return;
-				}
-				sprintf(srv_data, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Server-ID: %d\r\n\r\n", clients[i].requested_payload_bytes, i);
-				int end_index = strlen(srv_data);
-				uint8_t* start;
-				int missing;
-				if(clients[i].fp == NULL){
-					for(int j=0; j<clients[i].requested_payload_bytes; j++){
-						srv_data[end_index + j] = 'X';
-					}
-					srv_data[end_index + clients[i].requested_payload_bytes] = 0;
-					start = srv_data+clients[i].current_resp_bytes;
-					missing = strlen(srv_data) - clients[i].current_resp_bytes;
-				}else{
-					if(clients[i].current_resp_bytes < end_index){
-						// Read the whole file from the beginning
-						disable_signal_reception(false);
-						fseek(clients[i].fp, 0, SEEK_SET); // seek back to beginning of file
-						enable_signal_reception(false);
-						int res = fread(srv_data+end_index, clients[i].requested_payload_bytes, 1, clients[i].fp);
-						if(res < 0){
-							perror("fread");
-							ERROR("fread if");
-						}
-						start = srv_data;
-						missing = end_index + res;
-					}else{
-						int start_position = clients[i].current_resp_bytes - end_index; // How many bytes we already have sent through mywrite
-						disable_signal_reception(false);
-						fseek(clients[i].fp, start_position, SEEK_SET); // seek to the first byte that was not sent through mywrite
-						enable_signal_reception(false);
-						int missing_from_file = clients[i].requested_payload_bytes - start_position;
-						int res = fread(srv_data, missing_from_file, 1, clients[i].fp);
-						if(res < 0){
-							perror("fread");
-							ERROR("fread else");
-						}
-						start = srv_data;
-						missing = res;
-					}
-				}
-				int res = mywrite(clients[i].s, start, missing);
-				if(res < 0){
-					if(myerrno == EAGAIN){
-						myerrno = 0;
-						goto single_app_return;
-					}else{
-						myperror("mywrite");
-						ERROR("mywrite error");
-					}
-				}
-				clients[i].current_resp_bytes += res;
-				if(clients[i].current_resp_bytes == end_index + clients[i].requested_payload_bytes){
-					clients[i].srv_st = SERVER_ST_REQ;
-					memset(clients[i].req_arr, 0, sizeof(clients[i].req_arr));
-					clients[i].delay_timer = 0;
-
-					if(clients[i].fp != NULL){
-						fclose(clients[i].fp);
-						clients[i].fp = NULL;
-					}
-				}
-			}
-			single_app_return:
-			;
-		}
-
-		// Stopped cleanup
-		int cur = 0;
-		while(cur < num_clients){
-			if(clients[cur].srv_st == SERVER_ST_STOPPED){
-				// copy clients from cur+1 to num_clients-1 (included), so num_clients-cur-1 in total
-				for(int cur2 = cur+1; cur2 < num_clients; cur2++){
-					clients[cur2-1] = clients[cur2];
-				}
-				num_clients--;
-				DEBUG("num_clients=%d", num_clients);
-				if(num_clients == 0){
-					safe_myfree(clients);
-					clients = NULL;
-				}else{
-					clients = safe_myrealloc(clients, sizeof(struct single_srv_data)*num_clients);
-				}
-			}else{
-				cur++;
-			}
-		}
-		if(MAIN_LOOP_NANOSLEEP){
-			nanosleep(&short_sleep, NULL);
-		}
-	}
-	DEBUG("SERVER - ALL STOPPED");
-	DEBUG("wait...");
-	persistent_nanosleep(2, 0);
-	DEBUG("full_duplex_server_app end");
-}
-
+/* ---------- TLS plumbing ---------- */
 
 static int myread_bio(BIO* b, char* buf, int len){
-  // Claude black magic
-
 	BIO_clear_retry_flags(b);
 	int ret = myread((int)(intptr_t) BIO_get_data(b), (unsigned char*) buf, len);
 	if(ret < 0 && myerrno == EAGAIN){
@@ -14307,8 +14128,6 @@ static int myread_bio(BIO* b, char* buf, int len){
 }
 
 static int mywrite_bio(BIO* b, const char* buf, int len){
-  // Claude black magic
-
 	BIO_clear_retry_flags(b);
 	int ret = mywrite((int)(intptr_t) BIO_get_data(b), (uint8_t*) buf, len);
 	if(ret < 0 && myerrno == EAGAIN){
@@ -14319,29 +14138,8 @@ static int mywrite_bio(BIO* b, const char* buf, int len){
 }
 
 static long ctrl_bio(BIO* b, int cmd, long num, void* ptr){
-  // Claude black magic
-  
 	return cmd == BIO_CTRL_FLUSH;
 }
-
-enum ssl_server_state{
-	SSL_SRV_ST_HANDSHAKE = 0,
-	SSL_SRV_ST_REQ,
-	SSL_SRV_ST_RESP,
-	SSL_SRV_ST_STOPPED,
-};
-
-struct ssl_srv_data{
-	int s;
-	SSL* ssl;
-	enum ssl_server_state st;
-	char req_arr[REQ_BUF_SIZE];
-	char resp_hdr[128];
-	int resp_hdr_len;
-	int requested_payload_bytes;
-	int current_resp_bytes;
-	int64_t delay_timer;
-};
 
 // true if the SSL call has to be repeated later; false if the connection is over
 static bool ssl_srv_retry(SSL* ssl, int ret){
@@ -14349,126 +14147,250 @@ static bool ssl_srv_retry(SSL* ssl, int ret){
 	return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
 }
 
-static void ssl_srv_end_client(struct ssl_srv_data* c){
-	SSL_free(c->ssl); // also frees the BIO
-	myclose(c->s);
-	c->st = SSL_SRV_ST_STOPPED;
+/* ---------- Transport: the only place where plaintext and TLS differ ---------- */
+
+// > 0: bytes read; 0: nothing yet, retry later; -1: connection over (EOF or error)
+static int srv_conn_read(struct srv_conn* c, char* buf, int len){
+	if(c->ssl == NULL){
+		int n = myread(c->s, (unsigned char*) buf, len);
+		if(n < 0 && myerrno == EAGAIN){
+			myerrno = 0;
+			return 0;
+		}
+		return (n > 0) ? n : -1; // n == 0: peer closed
+	}
+	int n = SSL_read(c->ssl, buf, len);
+	if(n > 0){
+		return n;
+	}
+	return ssl_srv_retry(c->ssl, n) ? 0 : -1;
 }
 
-void ssl_full_duplex_server_app(int listening_socket){
-	SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
-	if(SSL_CTX_use_certificate_chain_file(ctx, "/etc/letsencrypt/live/mstcp.duckdns.org/fullchain.pem") != 1 || SSL_CTX_use_PrivateKey_file(ctx, "/etc/letsencrypt/live/mstcp.duckdns.org/privkey.pem", SSL_FILETYPE_PEM) != 1){
-		ERROR("cannot load the certificate chain / private key");
+// > 0: bytes written; 0: no room yet, retry later with the same data; -1: connection over
+static int srv_conn_write(struct srv_conn* c, const char* buf, int len){
+	if(c->ssl == NULL){
+		int n = mywrite(c->s, (uint8_t*) buf, len);
+		if(n < 0 && myerrno == EAGAIN){
+			myerrno = 0;
+			return 0;
+		}
+		return n;
 	}
-	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+	int n = SSL_write(c->ssl, buf, len);
+	if(n > 0){
+		return n;
+	}
+	return ssl_srv_retry(c->ssl, n) ? 0 : -1;
+}
 
-	BIO_METHOD* bio_method = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "mytcp");
-	BIO_meth_set_read(bio_method, myread_bio);
-	BIO_meth_set_write(bio_method, mywrite_bio);
-	BIO_meth_set_ctrl(bio_method, ctrl_bio);
+static void srv_conn_close(struct srv_conn* c){
+	if(c->ssl != NULL){
+		SSL_free(c->ssl); // also frees the BIO
+		c->ssl = NULL;
+	}
+	if(c->fp != NULL){
+		fclose(c->fp);
+		c->fp = NULL;
+	}
+	myclose(c->s);
+	c->st = SRV_ST_STOPPED;
+}
 
-	memset(srv_data, 'X', RESP_PAYLOAD_BYTES); // all response bodies are slices of this
+static void srv_accept(int listening_socket, SSL_CTX* ctx, BIO_METHOD* bio_method, struct srv_conn** clients, int* num_clients){
+	if(listening_socket < 0){
+		return;
+	}
+	struct sockaddr_in remote_addr;
+	remote_addr.sin_family = AF_INET;
+	int len = sizeof(struct sockaddr_in);
+	int s = myaccept(listening_socket, (struct sockaddr*) &remote_addr, &len);
+	if(s < 0){
+		myerrno = 0;
+		return;
+	}
+	*clients = safe_myrealloc(*clients, sizeof(struct srv_conn)*(*num_clients + 1));
+	struct srv_conn* c = &(*clients)[*num_clients];
+	memset(c, 0, sizeof(*c));
+	c->s = s;
+	c->st = SRV_ST_REQ;
+	if(ctx != NULL){
+		BIO* bio = BIO_new(bio_method);
+		BIO_set_data(bio, (void*)(intptr_t) s); // the fd by value: clients[] gets reallocated
+		BIO_set_init(bio, 1);
+		c->ssl = SSL_new(ctx);
+		SSL_set_bio(c->ssl, bio, bio);
+		SSL_set_accept_state(c->ssl);
+		c->st = SRV_ST_HANDSHAKE;
+	}
+	(*num_clients)++;
+}
 
-	struct ssl_srv_data* clients = NULL;
+/* ---------- Application logic (shared) ---------- */
+
+static void srv_parse_request(struct srv_conn* c){
+	// Before the path is cut, so the header is still visible
+	char* delay_header = strcasestr(c->req_arr, "X-Delay: ");
+	if(delay_header != NULL && *(delay_header + strlen("X-Delay: ")) == '1'){
+		c->delay_timer = get_timestamp_ms() + DELAY_DURATION_MS;
+	}
+
+	c->requested_payload_bytes = 0;
+	c->fp = NULL;
+	char* path = strchr(c->req_arr, '/');
+	if(path != NULL){
+		path++;
+		char* path_end = path;
+		bool all_digits = true;
+		while(*path_end != ' ' && *path_end != '?' && *path_end != '\r' && *path_end != '\n' && *path_end != '\0'){
+			if(*path_end < '0' || *path_end > '9'){
+				all_digits = false;
+			}
+			path_end++;
+		}
+		if(all_digits && path_end != path){
+			c->requested_payload_bytes = atoi(path);
+			if(c->requested_payload_bytes > RESP_PAYLOAD_BYTES){
+				ERROR("srv_parse_request requested %d bytes > RESP_PAYLOAD_BYTES", c->requested_payload_bytes);
+			}
+		}else{
+			*path_end = '\0';
+			char file_path[100];
+			snprintf(file_path, sizeof(file_path), "%s", (path_end != path) ? path : "index.html");
+			c->fp = fopen(file_path, "r");
+			if(c->fp != NULL){
+				disable_signal_reception(false);
+				fseek(c->fp, 0, SEEK_END);
+				enable_signal_reception(false);
+				c->requested_payload_bytes = (int) ftell(c->fp);
+			}
+		}
+	}
+
+	c->resp_hdr_len = snprintf(c->resp_hdr, sizeof(c->resp_hdr), "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Server-ID: %d\r\n\r\n", c->requested_payload_bytes, c->s);
+	c->current_resp_bytes = 0;
+	c->st = SRV_ST_RESP;
+}
+
+// File body bytes from 'offset': same offset -> same data and length (needed by SSL_write retries)
+static int srv_file_chunk(struct srv_conn* c, int offset, const char** ptr){
+	int chunk = MIN(c->requested_payload_bytes - offset, SRV_FILE_CHUNK);
+	disable_signal_reception(false);
+	fseek(c->fp, offset, SEEK_SET);
+	enable_signal_reception(false);
+	int got = fread(srv_file_buf, 1, chunk, c->fp);
+	if(got <= 0 && chunk > 0){
+		ERROR("srv_file_chunk fread returned %d", got);
+	}
+	*ptr = (const char*) srv_file_buf;
+	return got;
+}
+
+void full_duplex_server_app(int plain_listening_socket, int tls_listening_socket){
+	SSL_CTX* ctx = NULL;
+	BIO_METHOD* bio_method = NULL;
+	if(tls_listening_socket >= 0){
+		ctx = SSL_CTX_new(TLS_server_method());
+		if(SSL_CTX_use_certificate_chain_file(ctx, TLS_CERT_CHAIN_FILE) != 1 || SSL_CTX_use_PrivateKey_file(ctx, TLS_PRIVATE_KEY_FILE, SSL_FILETYPE_PEM) != 1){
+			ERROR("cannot load the certificate chain / private key");
+		}
+		SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+		bio_method = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "mytcp");
+		BIO_meth_set_read(bio_method, myread_bio);
+		BIO_meth_set_write(bio_method, mywrite_bio);
+		BIO_meth_set_ctrl(bio_method, ctrl_bio);
+	}
+
+	memset(srv_data + SRV_HDR_ROOM, 'X', RESP_PAYLOAD_BYTES);
+
+	struct srv_conn* clients = NULL;
 	int num_clients = 0;
 	while(true){
-		struct sockaddr_in remote_addr;
-		remote_addr.sin_family = AF_INET;
-		int len = sizeof(struct sockaddr_in);
-		int new_s = myaccept(listening_socket, (struct sockaddr*) &remote_addr, &len);
-		if(new_s >= 0){
-			BIO* bio = BIO_new(bio_method);
-			BIO_set_data(bio, (void*)(intptr_t) new_s); // the fd by value: clients[] gets reallocated
-			BIO_set_init(bio, 1);
-			SSL* ssl = SSL_new(ctx);
-			SSL_set_bio(ssl, bio, bio);
-			SSL_set_accept_state(ssl);
-
-			clients = safe_myrealloc(clients, sizeof(struct ssl_srv_data)*(num_clients+1));
-			memset(&clients[num_clients], 0, sizeof(clients[num_clients]));
-			clients[num_clients].s = new_s;
-			clients[num_clients].ssl = ssl;
-			clients[num_clients].st = SSL_SRV_ST_HANDSHAKE;
-			num_clients++;
-		}
+		srv_accept(plain_listening_socket, NULL, NULL, &clients, &num_clients);
+		srv_accept(tls_listening_socket, ctx, bio_method, &clients, &num_clients);
 
 		for(int i=0; i<num_clients; i++){
-			struct ssl_srv_data* c = &clients[i];
+			struct srv_conn* c = &clients[i];
 
-			if(c->st == SSL_SRV_ST_HANDSHAKE){
+			if(c->st == SRV_ST_HANDSHAKE){
 				int ret = SSL_do_handshake(c->ssl);
 				if(ret == 1){
-					c->st = SSL_SRV_ST_REQ;
+					c->st = SRV_ST_REQ;
 				}else if(!ssl_srv_retry(c->ssl, ret)){
-					ssl_srv_end_client(c);
+					srv_conn_close(c);
 				}
 
-			}else if(c->st == SSL_SRV_ST_REQ){
+			}else if(c->st == SRV_ST_REQ){
 				int used = strlen(c->req_arr);
-				int n = SSL_read(c->ssl, c->req_arr + used, sizeof(c->req_arr) - 1 - used);
-				if(n <= 0){
-					if(!ssl_srv_retry(c->ssl, n)){
-						ssl_srv_end_client(c);
-					}
+				if(used >= (int) sizeof(c->req_arr) - 1){
+					ERROR("full_duplex_server_app request longer than REQ_BUF_SIZE");
+				}
+				int n = srv_conn_read(c, c->req_arr + used, sizeof(c->req_arr) - 1 - used);
+				if(n < 0){
+					srv_conn_close(c);
+					continue;
+				}
+				if(n == 0){
 					continue;
 				}
 				c->req_arr[used + n] = '\0';
 				if(strstr(c->req_arr, "\r\n\r\n") != NULL){
-					c->requested_payload_bytes = atoi(strstr(c->req_arr, "/") + 1);
-					char* delay_header = strcasestr(c->req_arr, "X-Delay: ");
-					if(delay_header != NULL && *(delay_header + strlen("X-Delay: ")) == '1'){
-						c->delay_timer = get_timestamp_ms() + DELAY_DURATION_MS;
-					}
-					c->resp_hdr_len = sprintf(c->resp_hdr, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Server-ID: %d\r\n\r\n", c->requested_payload_bytes, c->s);
-					c->current_resp_bytes = 0;
-					c->st = SSL_SRV_ST_RESP;
+					//DEBUG("Request fd %d:\n%s", c->s, c->req_arr);
+					srv_parse_request(c);
 				}
 
-			}else if(c->st == SSL_SRV_ST_RESP){
+			}else if(c->st == SRV_ST_RESP){
 				if(c->delay_timer != 0 && get_timestamp_ms() < c->delay_timer){
 					continue;
 				}
 				const char* start;
 				int missing;
-				if(c->current_resp_bytes < c->resp_hdr_len){
+				if(c->fp == NULL){
+					// Header copied right before the 'X' bytes: header and body go out as one contiguous write
+					memcpy(srv_data + SRV_HDR_ROOM - c->resp_hdr_len, c->resp_hdr, c->resp_hdr_len);
+					start = (const char*) srv_data + SRV_HDR_ROOM - c->resp_hdr_len + c->current_resp_bytes;
+					missing = c->resp_hdr_len + c->requested_payload_bytes - c->current_resp_bytes;
+				}else if(c->current_resp_bytes < c->resp_hdr_len){
 					start = c->resp_hdr + c->current_resp_bytes;
 					missing = c->resp_hdr_len - c->current_resp_bytes;
 				}else{
-					int body_sent = c->current_resp_bytes - c->resp_hdr_len;
-					start = (const char*) srv_data + body_sent;
-					missing = c->requested_payload_bytes - body_sent;
+					missing = srv_file_chunk(c, c->current_resp_bytes - c->resp_hdr_len, &start);
 				}
 				if(missing > 0){
-					int n = SSL_write(c->ssl, start, missing);
-					if(n <= 0){
-						if(!ssl_srv_retry(c->ssl, n)){
-							ssl_srv_end_client(c);
-						}
+					int n = srv_conn_write(c, start, missing);
+					if(n < 0){
+						srv_conn_close(c);
 						continue;
 					}
 					c->current_resp_bytes += n;
+					//DEBUG("fd %d sent %d bytes:\n%.*s", c->s, n, n, start);
 				}
 				if(c->current_resp_bytes == c->resp_hdr_len + c->requested_payload_bytes){
-					c->st = SSL_SRV_ST_REQ;
+					if(c->fp != NULL){
+						fclose(c->fp);
+						c->fp = NULL;
+					}
 					memset(c->req_arr, 0, sizeof(c->req_arr));
 					c->delay_timer = 0;
+					c->st = SRV_ST_REQ;
 				}
 			}
 		}
 
-		// Stopped cleanup (same as full_duplex_server_app)
+		// Stopped cleanup
 		int cur = 0;
 		while(cur < num_clients){
-			if(clients[cur].st == SSL_SRV_ST_STOPPED){
+			if(clients[cur].st == SRV_ST_STOPPED){
 				for(int cur2 = cur+1; cur2 < num_clients; cur2++){
 					clients[cur2-1] = clients[cur2];
 				}
 				num_clients--;
+				DEBUG("num_clients=%d", num_clients);
 				if(num_clients == 0){
 					safe_myfree(clients);
 					clients = NULL;
 				}else{
-					clients = safe_myrealloc(clients, sizeof(struct ssl_srv_data)*num_clients);
+					clients = safe_myrealloc(clients, sizeof(struct srv_conn)*num_clients);
 				}
 			}else{
 				cur++;
@@ -14480,7 +14402,28 @@ void ssl_full_duplex_server_app(int listening_socket){
 	}
 }
 
-
+int create_listening_socket(uint16_t port){
+	int s = mysocket(AF_INET, SOCK_STREAM, 0);
+	if(s == -1){
+		myperror("mysocket");
+		exit(EXIT_FAILURE);
+	}
+	struct sockaddr_in loc_addr;
+	memset(&loc_addr, 0, sizeof(loc_addr));
+	loc_addr.sin_family = AF_INET;
+	loc_addr.sin_port = htons(port);
+	loc_addr.sin_addr.s_addr = 0; // myip
+	if(mybind(s, (struct sockaddr*) &loc_addr, sizeof(struct sockaddr_in)) == -1){
+		myperror("mybind");
+		exit(EXIT_FAILURE);
+	}
+	if(mylisten(s, 128) == -1){
+		myperror("mylisten");
+		exit(EXIT_FAILURE);
+	}
+	DEBUG("listening on port %u", port);
+	return s;
+}
 
 int main(){
 	// https://chatgpt.com/share/6831f26e-d848-8007-9105-69f30fe620ff
@@ -14543,29 +14486,9 @@ int main(){
 	if(MAIN_MODE == CLIENT){
 		main_client_app();
 	}else if(MAIN_MODE == SERVER){
-		int listening_socket=mysocket(AF_INET,SOCK_STREAM,0);
-		if(listening_socket == -1){
-			myperror("mysocket");
-			exit(EXIT_FAILURE);
-		}
-		DEBUG("mysocket OK");
-		struct sockaddr_in loc_addr;
-		loc_addr.sin_family = AF_INET;
-		loc_addr.sin_port = htons(19500); // Automatic port
-		loc_addr.sin_addr.s_addr = 0; // Automatic addr (myip)
-		if( -1 == mybind(listening_socket,(struct sockaddr *) &loc_addr, sizeof(struct sockaddr_in))){
-			myperror("mybind"); 
-			exit(EXIT_FAILURE);
-		}
-		DEBUG("mybind OK");
-		if ( mylisten(listening_socket,128) == -1 ) { 
-			myperror("mylisten"); 
-			exit(EXIT_FAILURE);
-		}
-		DEBUG("mylisten OK");
-		
-		//full_duplex_server_app(listening_socket);
-    ssl_full_duplex_server_app(listening_socket);
+		int plain_s = create_listening_socket(SRV_PLAIN_PORT);
+		int tls_s = create_listening_socket(SRV_TLS_PORT);
+		full_duplex_server_app(plain_s, tls_s);
 	}else{
 		ERROR("Invalid MAIN_MODE %d", MAIN_MODE);
 	}
