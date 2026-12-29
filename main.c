@@ -30,7 +30,7 @@
 /* DEFINE MACROS */
 
 //#define NODEBUG
-#define NOLOGS
+//#define NOLOGS
 //#define SHORTLOGS
 
 #define MALLOC_IMPL_GLIBC 0
@@ -8659,22 +8659,35 @@ void LOG_TCP_SEGMENT(char* direction, uint8_t* segment_buf, int len){
 	LOG_OBJ_START();
 	LOG_FIELD("type", "\"PKT\"");
 	LOG_FIELD("direction", "\"%s\"", direction);
-	int payload_length = len - (4*(tcp->d_offs_res >> 4));
+	LOG_FIELD("src_port", "%u", ntohs(tcp->s_port));
+	LOG_FIELD("dst_port", "%u", ntohs(tcp->d_port));
+	int header_length = 4*(tcp->d_offs_res >> 4);
+	int payload_length = len - header_length;
 	LOG_FIELD("payload_length", "%d", payload_length);
-	bool syn = tcp->flags & SYN;
-	bool ack = tcp->flags & ACK;
-	bool fin = tcp->flags & FIN;
-	bool dmp = tcp->d_offs_res & (DMP >> 8);
-	LOG_FIELD("SYN", "%s", syn?"true":"false");
-	LOG_FIELD("ACK", "%s", ack?"true":"false");
-	LOG_FIELD("FIN", "%s", fin?"true":"false");
-	LOG_FIELD("DMP", "%s", dmp?"true":"false");
+	bool flag_fin = tcp->flags & FIN;
+	bool flag_syn = tcp->flags & SYN;
+	bool flag_rst = tcp->flags & RST;
+	bool flag_psh = tcp->flags & PSH;
+	bool flag_ack = tcp->flags & ACK;
+	bool flag_urg = tcp->flags & URG;
+	bool flag_ece = tcp->flags & ECE;
+	bool flag_cwr = tcp->flags & CWR;
+	bool flag_dmp = tcp->d_offs_res & (DMP >> 8);
+	LOG_FIELD("FIN", "%s", flag_fin?"true":"false");
+	LOG_FIELD("SYN", "%s", flag_syn?"true":"false");
+	LOG_FIELD("RST", "%s", flag_rst?"true":"false");
+	LOG_FIELD("PSH", "%s", flag_psh?"true":"false");
+	LOG_FIELD("ACK", "%s", flag_ack?"true":"false");
+	LOG_FIELD("URG", "%s", flag_urg?"true":"false");
+	LOG_FIELD("ECE", "%s", flag_ece?"true":"false");
+	LOG_FIELD("CWR", "%s", flag_cwr?"true":"false");
+	LOG_FIELD("DMP", "%s", flag_dmp?"true":"false");
 	
-	LOG_FIELD("sequence_number", "%u", htonl(tcp->seq));
-	if(ack){
-		LOG_FIELD("ack_number", "%u", htonl(tcp->ack));
+	LOG_FIELD("sequence_number", "%u", ntohl(tcp->seq));
+	if(flag_ack){
+		LOG_FIELD("ack_number", "%u", ntohl(tcp->ack));
 	}
-	LOG_FIELD("window", "%u", htons(tcp->window));
+	LOG_FIELD("window", "%u", ntohs(tcp->window));
 	
 
 	int ms_index = search_tcp_option(tcp, OPT_KIND_MS_TCP);
@@ -8684,9 +8697,9 @@ void LOG_TCP_SEGMENT(char* direction, uint8_t* segment_buf, int len){
 		LOG_FIELD("ssn", "%d", (( tcp->payload[ms_index+2] & 0x3) << 8 ) | (tcp->payload[ms_index+3]));
 	}
 	#ifndef SHORTLOGS
-	if(payload_length > 0 && !dmp){
+	if(payload_length > 0 && !flag_dmp){
 		char* str = mymalloc(payload_length + 1);
-		memcpy(str, ((uint8_t*)tcp->payload) + FIXED_OPTIONS_LENGTH, payload_length);
+		memcpy(str, segment_buf + header_length, payload_length); // real header length: peers may send fewer than 40 option bytes
 		str[payload_length] = 0;
 		for(int i=0; i<payload_length; i++){
 			if(( !(str[i] >= 'A' && str[i] <= 'Z') && !(str[i] >= 'a' && str[i] <= 'z') && !(str[i] >= '0' && str[i] <= '9') && !(str[i] == '/'||str[i] == '.'||str[i] == ':'))){
@@ -10955,9 +10968,43 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 	if(ip != NULL){
 		tcp = (struct tcp_segment*)((uint8_t*)ip+((ip->ver_ihl&0xF)*4));
 	}
+	if(event == FSM_EVENT_PKT_RCV && tcp == NULL){
+		ERROR("fsm tcp NULL for event == FSM_EVENT_PKT_RCV");
+	}
+
+	// A RST is valid if its sequence number is the next one we expect, or (the next one we expect - 1)
+	bool valid_rst_received = false; // If true, this flag also includes the condition FSM_EVENT_PKT_RCV
+	if(event == FSM_EVENT_PKT_RCV && (tcp->flags & RST)){
+		uint32_t received_seq = ntohl(tcp->seq);
+		uint32_t next_expected_seq = tcb->ack_offs + tcb->cumulativeack;
+		valid_rst_received = (received_seq == next_expected_seq || received_seq == next_expected_seq - 1);
+	}
+
 	switch(tcb->st){
+		case TCB_ST_CLOSED:
+			if(event == FSM_EVENT_PKT_RCV){
+				// ignore incoming packets for closed connections.
+				// This could happen when the peer sends a RST, and after that it sends other packets, or maybe there are out-of-order ones
+			}else if(event == FSM_EVENT_DO_CHANNEL_CLOSE){
+				// The application called myclose on a connection that was reset or refused: there is nothing to send, only resources to free.
+				// Go into time wait, but exit immediately, to reuse the TIME_WAIT cleanup code (same as TCB_ST_LAST_ACK)
+				tcb->fsm_timer = tick + 0;
+				tcb->st = TCB_ST_TIME_WAIT;
+				DEBUG("TCB_ST_CLOSED -> TCB_ST_TIME_WAIT (timeout 0)");
+				LOG_MESSAGE("TCB_ST_CLOSED -> TCB_ST_TIME_WAIT");
+			}else{
+				ERROR("unexpected fsm event %d with state TCB_ST_CLOSED", event);
+			}
+			break;
 		case TCB_ST_SYN_SENT:
 			if(event == FSM_EVENT_PKT_RCV){
+				if(valid_rst_received){
+					// Connection refused
+					tcb->st = TCB_ST_CLOSED;
+					DEBUG("TCB_ST_SYN_SENT -> TCB_ST_CLOSED (RST)");
+					LOG_MESSAGE("TCB_ST_SYN_SENT -> TCB_ST_CLOSED (RST)");
+					break;
+				}
 				if((tcp->flags&SYN) && (tcp->flags&ACK) && (htonl(tcp->ack)==tcb->seq_offs + 1)){
 					tcb->seq_offs++;
 					tcb->ack_offs = htonl(tcp->seq) + 1;	
@@ -11073,7 +11120,52 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			break;
 		case TCB_ST_LISTEN:
 			if(event == FSM_EVENT_PKT_RCV){
-				if((!(tcp->flags & SYN)) && (tcp->flags & ACK)){
+				if(tcp->flags & RST){
+					// Find the backlog entry of this connection
+					int backlog_index;
+					for(backlog_index = 0; backlog_index < fdinfo[s].backlog_length; backlog_index++){
+						tcb = &(fdinfo[s].channel_backlog[backlog_index]);
+						if(tcb->st != 0 && (tcp->s_port == tcb->r_port) && (ip->srcaddr == tcb->r_addr)){
+							break;
+						}
+					}
+					if(backlog_index == fdinfo[s].backlog_length){
+						// No entry found: probably a late RST for a connection that has already been freed
+						break;
+					}
+
+					// valid_rst_received can't be used here, because it was calculated on the TCB of the listening socket
+					uint32_t received_seq = ntohl(tcp->seq);
+					uint32_t next_expected_seq = tcb->ack_offs + tcb->cumulativeack;
+					if(received_seq != next_expected_seq && received_seq != next_expected_seq - 1){
+						break;
+					}
+
+					if(tcb->ms_option_enabled){
+						ERROR("Unexpected RST received for a backlog entry with MS-TCP enabled");
+					}
+
+					if(tcb->st == TCB_ST_SYN_RECEIVED){
+						// Handshake not completed: the only allocated memory is the SYN+ACK, still in the TX queue
+						if(tcb->txfirst == NULL){
+							ERROR("Unexpected empty TX queue for TCB_ST_SYN_RECEIVED in RST processing");
+						}
+						if(tcb->txfirst->next != NULL){
+							ERROR("Unexpected second segment in TX queue for TCB_ST_SYN_RECEIVED in RST processing");
+						}
+						myfree(tcb->txfirst->segment);
+						myfree(tcb->txfirst);
+						bzero(tcb, sizeof(struct tcpctrlblk)); // the backlog entry is free again (st = 0)
+						DEBUG("TCB_ST_SYN_RECEIVED -> backlog entry %d freed (RST)", backlog_index);
+						LOG_MESSAGE("TCB_ST_SYN_RECEIVED -> backlog entry freed (RST)");
+					}else if(tcb->st == TCB_ST_ESTABLISHED){
+						// Handshake completed, but not accepted yet: myaccept will return it anyway, and the application will be notified by myread/mywrite
+						tcb->st = TCB_ST_CLOSED;
+						DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST, backlog entry %d)", backlog_index);
+						LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST, backlog entry)");
+					}
+					break;
+				} else if((!(tcp->flags & SYN)) && (tcp->flags & ACK)){
 					// ACK of the 3 way handshake: Find the corresponding entry in the backlog, and transition it from SYN_RECEIVED to ESTABLISHED
 
 					int backlog_index;
@@ -11306,7 +11398,24 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			}
 			break;
 		case TCB_ST_ESTABLISHED:
-			if(event ==FSM_EVENT_PKT_RCV && (tcp->flags & SYN)){
+			if(valid_rst_received){
+				if(tcb->ms_option_enabled){
+					ERROR("Unexpected RST received in TCB_ST_ESTABLISHED with MS-TCP enabled");
+				}
+				if(tcb->write_side_close_state[0] > WR_CLOSE_ST_OPEN){
+					// myclose already called (the FIN was waiting for the TX buffer to empty): free everything at the next tick
+					tcb->fsm_timer = tick + 0;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_TIME_WAIT (RST)");
+					LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_TIME_WAIT (RST)");
+				}else{
+					// The application will be notified by myread/mywrite
+					tcb->st = TCB_ST_CLOSED;
+					DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST)");
+					LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST)");
+				}
+				break;
+			}else if(event ==FSM_EVENT_PKT_RCV && (tcp->flags & SYN)){
 				// The SYN+ACK has been retransmitted (ignored)
 				break;
 			}else if(event == FSM_EVENT_STREAM_TIMEOUT){
@@ -11394,6 +11503,20 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			break;
 		case TCB_ST_FIN_WAIT_1:
 			if(event == FSM_EVENT_PKT_RCV){
+				if(valid_rst_received){
+					if(tcb->ms_option_enabled){
+						ERROR("Unexpected RST received in TCB_ST_FIN_WAIT_1 with MS-TCP enabled");
+					}
+					if(tcb->write_side_close_state[0] == WR_CLOSE_ST_OPEN){
+						ERROR("RST in TCB_ST_FIN_WAIT_1 but write side is still open");
+					}
+					tcb->fsm_timer = tick + 0;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_FIN_WAIT_1 -> TCB_ST_TIME_WAIT (RST)");
+					LOG_MESSAGE("TCB_ST_FIN_WAIT_1 -> TCB_ST_TIME_WAIT (RST)");
+					break;
+				}
+
 				if(tcb->txlast == NULL){
 					ERROR("TX queue empty but we are still in TCB_ST_FIN_WAIT_1");
 				}
@@ -11434,6 +11557,20 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			break;
 		case TCB_ST_FIN_WAIT_2:
 			if(event == FSM_EVENT_PKT_RCV){
+				if(valid_rst_received){
+					if(tcb->ms_option_enabled){
+						ERROR("Unexpected RST received in TCB_ST_FIN_WAIT_2 with MS-TCP enabled");
+					}
+					if(tcb->write_side_close_state[0] == WR_CLOSE_ST_OPEN){
+						ERROR("RST in TCB_ST_FIN_WAIT_2 but write side is still open");
+					}
+					tcb->fsm_timer = tick + 0;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_FIN_WAIT_2 -> TCB_ST_TIME_WAIT (RST)");
+					LOG_MESSAGE("TCB_ST_FIN_WAIT_2 -> TCB_ST_TIME_WAIT (RST)");
+					break;
+				}
+
 				bool fin_received = ((tcp->flags)&FIN);
 				if(fin_received){
 					tcb->fsm_timer = tick + tcb->timeout * 4;
@@ -11448,7 +11585,21 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 				ERROR("unexpected fsm state TCB_ST_CLOSE_WAIT with MS-TCP enabled");
 			}
 			if(event == FSM_EVENT_PKT_RCV){
-				// ignore
+				if(valid_rst_received){
+					if(tcb->write_side_close_state[0] > WR_CLOSE_ST_OPEN){
+						// myclose already called (the FIN was waiting for the TX buffer to empty): free everything at the next tick
+						tcb->fsm_timer = tick + 0;
+						tcb->st = TCB_ST_TIME_WAIT;
+						DEBUG("TCB_ST_CLOSE_WAIT -> TCB_ST_TIME_WAIT (RST)");
+						LOG_MESSAGE("TCB_ST_CLOSE_WAIT -> TCB_ST_TIME_WAIT (RST)");
+					}else{
+						// The application will be notified by myread/mywrite
+						tcb->st = TCB_ST_CLOSED;
+						DEBUG("TCB_ST_CLOSE_WAIT -> TCB_ST_CLOSED (RST)");
+						LOG_MESSAGE("TCB_ST_CLOSE_WAIT -> TCB_ST_CLOSED (RST)");
+					}
+					break;
+				}
 			}else if(event == FSM_EVENT_DO_CHANNEL_CLOSE){
 				prepare_tcp(s, -1, FIN|ACK, NULL, 0, PAYLOAD_OPTIONS_TEMPLATE, sizeof(PAYLOAD_OPTIONS_TEMPLATE));
 				tcb->st = TCB_ST_LAST_ACK;
@@ -11458,9 +11609,20 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			break;
 		case TCB_ST_CLOSING:
 			if(tcb->ms_option_enabled){
-				ERROR("unexpected fsm state TCB_ST_CLOSE_WAIT with MS-TCP enabled");
+				ERROR("unexpected fsm state TCB_ST_CLOSING with MS-TCP enabled");
 			}
 			if(event == FSM_EVENT_PKT_RCV){
+				if(valid_rst_received){
+					if(tcb->write_side_close_state[0] == WR_CLOSE_ST_OPEN){
+						ERROR("RST in TCB_ST_CLOSING but write side is still open");
+					}
+					tcb->fsm_timer = tick + 0;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_CLOSING -> TCB_ST_TIME_WAIT (RST)");
+					LOG_MESSAGE("TCB_ST_CLOSING -> TCB_ST_TIME_WAIT (RST)");
+					break;
+				}
+
 				// Copied from the TCB_ST_FIN_WAIT_1 fsm
 				if(tcb->txlast == NULL){
 					ERROR("TX queue empty but we are still in TCB_ST_CLOSING");
@@ -11486,6 +11648,19 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 			break;
 		case TCB_ST_LAST_ACK:
 			if(event == FSM_EVENT_PKT_RCV){
+				if(valid_rst_received){
+					if(tcb->ms_option_enabled){
+						ERROR("Unexpected RST received in TCB_ST_LAST_ACK with MS-TCP enabled");
+					}
+					if(tcb->write_side_close_state[0] == WR_CLOSE_ST_OPEN){
+						ERROR("RST in TCB_ST_LAST_ACK but write side is still open");
+					}
+					tcb->fsm_timer = tick + 0;
+					tcb->st = TCB_ST_TIME_WAIT;
+					DEBUG("TCB_ST_LAST_ACK -> TCB_ST_TIME_WAIT (RST)");
+					LOG_MESSAGE("TCB_ST_LAST_ACK -> TCB_ST_TIME_WAIT (RST)");
+					break;
+				}
 				bool fin_acked = (tcp->ack == htonl(ntohl(tcb->txlast->segment->seq)+1));
 				if(fin_acked){
 					// Go into time wait, but exit immediately
@@ -11729,9 +11904,8 @@ int myaccept(int s, struct sockaddr* addr, int * len){
 		}
 		if(fdinfo[s].ready_channels > 0){
 			int cursor_index;
-			/* The condition st != TCB_ST_ESTABLISHED will be valid also if the passive open connection establishment behaviour 
-			is changed, and not only the listening socket is used to open one connection at a time */
-			for(cursor_index = 0; cursor_index < fdinfo[s].backlog_length && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_ESTABLISHED; cursor_index++);
+			// TCB_ST_CLOSED: the connection was reset by the peer before being accepted. It is returned anyway, and the application will be notified by myread/mywrite
+			for(cursor_index = 0; cursor_index < fdinfo[s].backlog_length && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_ESTABLISHED && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_CLOSED; cursor_index++);
 			if(cursor_index == fdinfo[s].backlog_length){
 				ERROR("myaccept ready_channels > 0 but no TCB found in the backlog");
 			}
@@ -11785,11 +11959,13 @@ int myaccept(int s, struct sockaddr* addr, int * len){
 }
 
 int mywrite(int s, uint8_t * buffer, int maxlen){
-	if(fdinfo[s].st != FDINFO_ST_TCB_CREATED || fdinfo[s].tcb == NULL || fdinfo[s].tcb->st != TCB_ST_ESTABLISHED){
+	if(fdinfo[s].st != FDINFO_ST_TCB_CREATED || fdinfo[s].tcb == NULL || (fdinfo[s].tcb->st != TCB_ST_ESTABLISHED && fdinfo[s].tcb->st != TCB_ST_CLOSE_WAIT && fdinfo[s].tcb->st != TCB_ST_CLOSED)){
+		// CLOSE_WAIT is allowed with normal TCP, because the peer has already sent its FIN, but we can still add data to transmit
 		ERROR("mywrite invalid socket %d %d", fdinfo[s].st, FDINFO_ST_TCB_CREATED);
 	}
-	if(fdinfo[s].st != FDINFO_ST_TCB_CREATED || fdinfo[s].tcb->st != TCB_ST_ESTABLISHED){
-		myerrno = EINVAL;
+	if(fdinfo[s].tcb->st == TCB_ST_CLOSED){
+		// RST: the connection was reset by the peer; resources are freed after myclose
+		myerrno = ECONNRESET;
 		return -1;
 	}
 	int sid = fdinfo[s].sid;
@@ -11798,7 +11974,7 @@ int mywrite(int s, uint8_t * buffer, int maxlen){
 		ERROR("mywrite fd %d sid %d invalid stream state %d", s, sid, fdinfo[s].tcb->write_side_close_state[sid]);
 	}
 	if(maxlen < 0){
-		ERROR("mywrite invalid maxlen %d");
+		ERROR("mywrite invalid maxlen %d", maxlen);
 	}
 	if(maxlen == 0){
 		return 0;
@@ -11819,14 +11995,13 @@ int mywrite(int s, uint8_t * buffer, int maxlen){
 	}
 	
 	disable_signal_reception(false);
-
-	/*
-	for(int byte_num = 0; byte_num < actual_len; byte_num++){
-		fdinfo[s].tcb->stream_tx_buffer[sid][fdinfo[s].tcb->tx_buffer_occupied_region_end[sid]] = buffer[byte_num];
-		fdinfo[s].tcb->tx_buffer_occupied_region_end[sid] = (fdinfo[s].tcb->tx_buffer_occupied_region_end[sid] + 1) % TX_BUFFER_SIZE;
-		fdinfo[s].tcb->txfree[sid]--;
-	}
-	*/
+	if(fdinfo[s].tcb->st == TCB_ST_CLOSED){
+		// RST: the connection was reset in the meanwhile after the initial check
+		enable_signal_reception(false);
+		myerrno = ECONNRESET;
+		return -1;
+	}// At this point, we know that the connection is not closed, and since signals are blocked it will stay open until the end of the function
+	
 	struct tcpctrlblk* tcb = fdinfo[s].tcb;
 	int write_pos = tcb->tx_buffer_occupied_region_end[sid];
 	unsigned int bytes_to_end = TX_BUFFER_SIZE - write_pos;
@@ -11848,10 +12023,15 @@ int mywrite(int s, uint8_t * buffer, int maxlen){
 
 int myread(int s, unsigned char *buffer, int maxlen){
 	bool adwin_increased = false;
-	if((fdinfo[s].st != FDINFO_ST_TCB_CREATED) || (fdinfo[s].tcb->st < TCB_ST_ESTABLISHED )){ 
+	if((fdinfo[s].st != FDINFO_ST_TCB_CREATED) || (fdinfo[s].tcb->st < TCB_ST_ESTABLISHED && fdinfo[s].tcb->st != TCB_ST_CLOSED)){ 
 		ERROR("Invalid socket myread");
 		myerrno = EINVAL; 
-		return -1; 
+		return -1;
+	}
+	if(fdinfo[s].tcb->st == TCB_ST_CLOSED){
+		// RST: the connection was reset by the peer. Any unread data is discarded; resources are freed after myclose
+		myerrno = ECONNRESET;
+		return -1;
 	}
 	if (maxlen==0){
 		DEBUG("myread maxlen == 0");
@@ -11896,6 +12076,12 @@ int myread(int s, unsigned char *buffer, int maxlen){
 				enable_signal_reception(false);
 				pause();
 				disable_signal_reception(false);
+				if(tcb->st == TCB_ST_CLOSED){
+					// RST: the connection was reset while we were waiting, nothing else will arrive
+					enable_signal_reception(false);
+					myerrno = ECONNRESET;
+					return -1;
+				}
 				break;
 			case MYREAD_MODE_NON_BLOCKING:
 				enable_signal_reception(false);
@@ -12021,7 +12207,12 @@ int myclose(int s){
 	}
 	
 	tcb->write_side_close_state[sid] = WR_CLOSE_ST_LSS_REQUESTED;
-	scheduler(s);
+	if(tcb->st == TCB_ST_CLOSED){
+		// RST: the connection was reset or refused, so there is nothing to send; the fsm will handle the cleanup
+		fsm(s, FSM_EVENT_DO_CHANNEL_CLOSE, NULL, NULL);
+	}else{
+		scheduler(s);
+	}
 	enable_signal_reception(false);
 	return 0;
 }
@@ -12251,6 +12442,11 @@ void myio(int ignored){
 
 			assert_handler_lock_acquired("myio FSM_EVENT_PKT_RCV");
 			fsm(i, FSM_EVENT_PKT_RCV, ip, NULL);
+
+			if(tcp->flags & RST){
+				// The fsm has already done everything needed for a RST (valid or not): it has no data, no timestamps, and it must not go through the normal ACK processing
+				continue;
+			}
 
 			struct tcpctrlblk * tcb = fdinfo[i].tcb;
 			int backlog_index = -1;
@@ -14187,6 +14383,7 @@ static void srv_conn_close(struct srv_conn* c){
 	if(c->ssl != NULL){
 		SSL_free(c->ssl); // also frees the BIO
 		c->ssl = NULL;
+		ERR_clear_error();
 	}
 	if(c->fp != NULL){
 		fclose(c->fp);
@@ -14208,6 +14405,7 @@ static void srv_accept(int listening_socket, SSL_CTX* ctx, BIO_METHOD* bio_metho
 		myerrno = 0;
 		return;
 	}
+	DEBUG("myaccept listening %d fd %d", listening_socket, s);
 	*clients = safe_myrealloc(*clients, sizeof(struct srv_conn)*(*num_clients + 1));
 	struct srv_conn* c = &(*clients)[*num_clients];
 	memset(c, 0, sizeof(*c));
