@@ -117,7 +117,7 @@ int payload_size_arr[] = {RESP_PAYLOAD_BYTES};
 #define INTERNET_HOST_PORT 80
 #endif
 
-#define REQ_BUF_SIZE 1000
+#define REQ_BUF_SIZE 16384
 #define RESP_BUF_SIZE (100+RESP_PAYLOAD_BYTES)
 
 
@@ -12313,7 +12313,8 @@ void rtt_estimate(struct tcpctrlblk* tcb, struct tcp_segment* tcp){
 	}
 	int ts_index = search_tcp_option(tcp, OPT_KIND_TIMESTAMPS);
 	if(ts_index == -1){
-		ERROR("rtt_estimate segment without Timestamps option");
+		//ERROR("rtt_estimate segment without Timestamps option");
+		return; // segment without Timestamps option ignored for RTT estimate
 	}
 	uint32_t now = get_tcp_timestamp_ms();
 	uint32_t rtt_ms = now - ntohl(*(uint32_t*) (tcp->payload+ts_index+6));
@@ -12649,7 +12650,11 @@ void myio(int ignored){
 				}
 				highest_received_ack_shifted_network_order = tcb->txfirst->segment->seq;
 			}
-
+			
+			if(payload_length == 0 && !fin && ntohl(tcp->seq) == tcb->ack_offs + tcb->cumulativeack - 1){
+				// Received a keepalive probe without payload
+				tcb->requested_acks++;
+			}
 			if(!tcb->ms_option_enabled && payload_length == 0 && !fin){
 				// We run the window update here for 0-length segments for standard TCP, because they are excluded by the check (payload_length > 0 || fin)
 				if(tcp->ack == highest_received_ack_shifted_network_order){
@@ -12954,22 +12959,20 @@ void myio(int ignored){
 
 			// ts_recent update ( https://datatracker.ietf.org/doc/html/rfc7323#section-4.3 )
 			int ts_index = search_tcp_option(tcp, OPT_KIND_TIMESTAMPS);
-			if(ts_index < 0){
-				print_l2_packet(l2_rx_buf);
-				ERROR("Timestamps not received (myio)");
-			}
-			uint32_t segment_ts_val = ntohl(*(uint32_t*) (tcp->payload+ts_index+2));
-			uint32_t segment_seq = ntohl(tcp->seq);
-			/*
-			(2)	If:
-					SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
-				then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
-			*/
-			if(		((segment_ts_val - tcb->ts_offset) >= (tcb->ts_recent - tcb->ts_offset)) 
-					&& 
-					((segment_seq - tcb->ack_offs) <= tcb->cumulativeack)
-				){
-				tcb->ts_recent = segment_ts_val;
+			if(ts_index >= 0){
+				uint32_t segment_ts_val = ntohl(*(uint32_t*) (tcp->payload+ts_index+2));
+				uint32_t segment_seq = ntohl(tcp->seq);
+				/*
+				(2)	If:
+						SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+					then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+				*/
+				if(		((segment_ts_val - tcb->ts_offset) >= (tcb->ts_recent - tcb->ts_offset)) 
+						&& 
+						((segment_seq - tcb->ack_offs) <= tcb->cumulativeack)
+					){
+					tcb->ts_recent = segment_ts_val;
+				}
 			}
 
 			struct timespec start_scheduler, end_scheduler;
@@ -14470,8 +14473,12 @@ static void srv_parse_request(struct srv_conn* c){
 		}else{
 			*path_end = '\0';
 			char file_path[100];
-			snprintf(file_path, sizeof(file_path), "%s", (path_end != path) ? path : "index.html");
-			c->fp = fopen(file_path, "r");
+			snprintf(file_path, sizeof(file_path), "./%s", (path_end != path) ? path : "index.html");
+			// Only regular files inside the current folder: no ".." and no directories
+			struct stat file_info;
+			if(strstr(file_path, "/.") == NULL && stat(file_path, &file_info) == 0 && S_ISREG(file_info.st_mode)){
+				c->fp = fopen(file_path, "r");
+			}
 			if(c->fp != NULL){
 				disable_signal_reception(false);
 				fseek(c->fp, 0, SEEK_END);
