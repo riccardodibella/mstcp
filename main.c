@@ -11163,15 +11163,21 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 						tcb->st = TCB_ST_CLOSED;
 						DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST, backlog entry %d)", backlog_index);
 						LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_CLOSED (RST, backlog entry)");
+					}else if(tcb->st == TCB_ST_CLOSE_WAIT){
+						// Same as for TCB_ST_ESTABLISHED
+						tcb->st = TCB_ST_CLOSED;
+						DEBUG("TCB_ST_CLOSE_WAIT -> TCB_ST_CLOSED (RST, backlog entry %d)", backlog_index);
+						LOG_MESSAGE("TCB_ST_CLOSE_WAIT -> TCB_ST_CLOSED (RST, backlog entry)");
 					}
 					break;
 				} else if((!(tcp->flags & SYN)) && (tcp->flags & ACK)){
 					// ACK of the 3 way handshake: Find the corresponding entry in the backlog, and transition it from SYN_RECEIVED to ESTABLISHED
+					// It could also be a FIN: in this case, transition it from ESTABLISHED to CLOSE_WAIT
 
 					int backlog_index;
 					for(backlog_index = 0; backlog_index < fdinfo[s].backlog_length; backlog_index++){
 						tcb = &(fdinfo[s].channel_backlog[backlog_index]);
-						if(tcb->st == TCB_ST_SYN_RECEIVED && (tcp->s_port == tcb->r_port) && (ip->srcaddr == tcb->r_addr)){
+						if((tcb->st == TCB_ST_SYN_RECEIVED || tcb->st == TCB_ST_ESTABLISHED) && (tcp->s_port == tcb->r_port) && (ip->srcaddr == tcb->r_addr)){
 							// found matching backlog entry
 
 							// the current pointer "tcb" will be used for the remaining part of the code
@@ -11183,7 +11189,7 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 						break;
 					}
 
-					if(htonl(tcp->ack) == tcb->seq_offs + 1){
+					if(tcb->st == TCB_ST_SYN_RECEIVED && htonl(tcp->ack) == tcb->seq_offs + 1){
 						// Passive open connection establishment
 						myfree(tcb->txfirst->segment);
 						myfree(tcb->txfirst);
@@ -11229,6 +11235,16 @@ int fsm(int s, int event, struct ip_datagram * ip, struct sockaddr_in* active_op
 							tcb->lss_received[i] = tcb->lss_consumed[i] = false;
 						}
 						tcb->listening_fd = s;
+					}
+
+					if(tcb->st == TCB_ST_ESTABLISHED && (tcp->flags & FIN)){
+						// The peer has sent its FIN before the connection was accepted
+						if(tcb->ms_option_enabled){
+							ERROR("Unexpected FIN received for a backlog entry with MS-TCP enabled");
+						}
+						tcb->st = TCB_ST_CLOSE_WAIT;
+						DEBUG("TCB_ST_ESTABLISHED -> TCB_ST_CLOSE_WAIT (backlog entry %d)", backlog_index);
+						LOG_MESSAGE("TCB_ST_ESTABLISHED -> TCB_ST_CLOSE_WAIT (backlog entry)");
 					}
 
 
@@ -11904,8 +11920,9 @@ int myaccept(int s, struct sockaddr* addr, int * len){
 		}
 		if(fdinfo[s].ready_channels > 0){
 			int cursor_index;
+			// TCB_ST_CLOSE_WAIT: the peer has already sent its FIN. The application can still read the received data, send the response, and then close its side of the connection
 			// TCB_ST_CLOSED: the connection was reset by the peer before being accepted. It is returned anyway, and the application will be notified by myread/mywrite
-			for(cursor_index = 0; cursor_index < fdinfo[s].backlog_length && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_ESTABLISHED && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_CLOSED; cursor_index++);
+			for(cursor_index = 0; cursor_index < fdinfo[s].backlog_length && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_ESTABLISHED && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_CLOSE_WAIT && fdinfo[s].channel_backlog[cursor_index].st != TCB_ST_CLOSED; cursor_index++);
 			if(cursor_index == fdinfo[s].backlog_length){
 				ERROR("myaccept ready_channels > 0 but no TCB found in the backlog");
 			}
