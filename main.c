@@ -13143,7 +13143,7 @@ void mytimer(int ignored){
 				clock_gettime(CLOCK_REALTIME, &t1);
                 update_tcp_header_ns += (t1.tv_sec - t0.tv_sec) * 1000000000L + (t1.tv_nsec - t0.tv_nsec);
 				if(txcb->seq >= tcb->highest_sent_sequence_number){
-					tcb->highest_sent_sequence_number = txcb->seq + txcb->payloadlen + (txcb->fin?1:0);
+					tcb->highest_sent_sequence_number = txcb->seq + txcb->payloadlen + (txcb->fin?1:0) + ((txcb->segment->flags & SYN)?1:0);
 				}
 				clock_gettime(CLOCK_REALTIME, &t0);
 				send_ip((unsigned char*) txcb->segment, (unsigned char*) &(tcb->r_addr), txcb->totlen, TCP_PROTO);
